@@ -55,8 +55,8 @@ services:
 
   faq-workbench:
     build:
-      context: .
-      dockerfile: faq_workbench/Dockerfile
+      context: ${FAQ_WORKBENCH_BUILD_CONTEXT:-../faq_workbench}
+      dockerfile: Dockerfile
     env_file:
       - .env
     environment:

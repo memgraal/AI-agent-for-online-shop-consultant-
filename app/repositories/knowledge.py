@@ -28,13 +28,13 @@ _FAQ_SEARCH_SQL = text(
         SELECT COUNT(*)::integer AS relevance
         FROM (
             SELECT DISTINCT term
-            FROM regexp_split_to_table(lower(CAST(:query AS text)), '[^[:alnum:]_-]+') AS term
+            FROM regexp_split_to_table(lower(CAST(:query AS text)), '[^[:alnum:]-]+') AS term
             WHERE length(term) >= 2
             LIMIT 12
         ) AS terms
         WHERE lower(normalized_question || ' ' || answer) ILIKE '%' || terms.term || '%'
     ) AS score
-    WHERE is_published AND answer <> '' AND score.relevance > 0
+    WHERE is_published AND answer ~ '[^[:space:]]' AND score.relevance > 0
     ORDER BY score.relevance DESC, frequency DESC, id
     LIMIT 5
     """
