@@ -1,0 +1,43 @@
+services:
+  api:
+    environment:
+      FAQ_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sss_faq}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-sss_faq}
+  faq-workbench:
+    image: ${FAQ_WORKBENCH_IMAGE:-sss-faq-workbench:local}
+    env_file:
+      - .env
+    environment:
+      FAQ_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sss_faq}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-sss_faq}
+      FAQ_ADMIN_API_KEY: ${FAQ_ADMIN_API_KEY:?Set FAQ_ADMIN_API_KEY in .env}
+      FAQ_AI_SERVICE_URL: http://api:8000
+      FAQ_AI_SERVICE_ADMIN_KEY: ${ADMIN_API_KEY:?Set ADMIN_API_KEY in .env}
+    ports:
+      - "127.0.0.1:${FAQ_API_PORT:-8010}:8010"
+    volumes:
+      - fastembed-cache:/home/app/.cache/fastembed
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - from urllib.request import urlopen; urlopen('http://127.0.0.1:8010/health', timeout=3)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  fastembed-cache:

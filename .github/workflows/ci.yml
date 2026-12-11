@@ -3,6 +3,8 @@ name: Python CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "40 3 * * 1"
 
 permissions:
   contents: read
@@ -12,12 +14,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Audit pinned Python dependencies
+        run: |
+          python -m pip install pip-audit==2.10.1
+          python -m pip_audit --no-deps --progress-spinner off -r requirements.txt
+
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready --health-interval 2s
+          --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,13 +50,16 @@ jobs:
           cache: pip
           cache-dependency-path: |
             pyproject.toml
+            requirements.txt
       - name: Install AI service dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[test,lint]"
+          python -m pip install -c requirements.txt -e ".[test,lint]"
       - name: Lint application
         run: python -m ruff check app tests scripts
       - name: Test application
+        env:
+          TEST_POSTGRES_URL: postgresql+asyncpg://postgres@localhost:${{ job.services.postgres.ports[5432] }}/postgres
         run: python -m pytest -q tests
       - name: Compile Python sources
         run: |
@@ -46,3 +73,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build AI service image
         run: docker build --tag sss-ai-assistant:ci --file Dockerfile .
+      - name: Check tokenizer data without network access
+        run: >-
+          docker run --rm --network none --read-only sss-ai-assistant:ci
+          python -c "import tiktoken; tuple(tiktoken.get_encoding(name) for name in tiktoken.list_encoding_names())"

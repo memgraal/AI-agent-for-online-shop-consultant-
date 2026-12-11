@@ -1,4 +1,7 @@
 .env
+.env.*
+!.env.example
+.DS_Store
 .venv/
 __pycache__/
 *.py[cod]
@@ -230,3 +233,4 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+/dump.backup

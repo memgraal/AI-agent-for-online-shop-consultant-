@@ -1,10 +1,10 @@
 """LLM structured output and LangGraph state for FAQ analysis."""
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from pydantic import BaseModel, Field
 
-from app.schemas.faq import FAQCategory
+from app.schemas.content.faq import FAQCategory
 
 
 class FAQClusterDraft(BaseModel):
@@ -46,5 +46,6 @@ class FAQTextDraft(BaseModel):
 class FAQAnalysisState(TypedDict):
     input_text: str
     classification: JEvClassificationDraft | None
+    classification_degraded: NotRequired[bool]
     text_analysis: FAQTextDraft | None
     analysis: FAQAnalysisDraft | None

@@ -7,7 +7,11 @@ from pydantic import BaseModel
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "error"]
-    database: Literal["ok", "not_configured", "not_initialized", "unavailable"]
+    database: Literal["ok", "degraded", "not_configured", "not_initialized", "unavailable"]
+
+
+class LivenessResponse(BaseModel):
+    status: Literal["ok"] = "ok"
 
 
 class ReadinessChecks(BaseModel):

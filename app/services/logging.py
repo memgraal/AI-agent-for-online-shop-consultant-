@@ -9,18 +9,19 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
+from app.services.metrics import observe
 
 request_id_context: contextvars.ContextVar[str] = contextvars.ContextVar(
     "request_id", default="-"
 )
 
 _SAFE_FIELDS = (
-    "event", "request_id", "method", "path", "status_code", "duration_ms",
+    "event", "request_id", "span_id", "method", "path", "status_code", "duration_ms",
     "agent", "tool", "repository", "operation", "configured", "history_count",
     "message_chars", "answer_chars", "detail", "error_type", "client_host",
     "log_level", "log_format",
-    "database",
-    "input_tokens", "output_tokens", "total_tokens",
+    "database", "shop_id",
+    "input_tokens", "cached_input_tokens", "output_tokens", "total_tokens",
     "llm_provider", "llm_model",
     "category_count", "confidence",
     "revision",
@@ -69,6 +70,7 @@ class TextFormatter(logging.Formatter):
 
 def log_event(logger: logging.Logger, level: int, event: str, **fields: Any) -> None:
     """Emit a named event, filtering metadata to the explicitly safe schema."""
+    observe(event, fields.get("duration_ms"))
     safe = {key: value for key, value in fields.items() if key in _SAFE_FIELDS and key != "event"}
     logger.log(level, event, extra={"event": event, **safe})
 

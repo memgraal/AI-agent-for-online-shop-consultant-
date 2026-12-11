@@ -61,6 +61,7 @@ class DiscountStacking(StrEnum):
 
 class OperatorStatus(StrEnum):
     QUEUED_LOCAL = "queued_local"
+    ACCEPTED = "accepted"
 
 
 class Currency(StrEnum):

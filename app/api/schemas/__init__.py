@@ -1,8 +1,8 @@
 """Backward-compatible schema exports; prefer importing feature modules directly."""
 
-from app.schemas.chat import ChatMessage, ChatRequest, ChatResponse, WebSocketChatRequest
-from app.schemas.faq import FAQAnalysisRequest, FAQAnalysisResponse, FAQCluster, FAQQuestionInput
-from app.schemas.knowledge import KnowledgeDocumentInput
+from app.schemas.conversation.chat import ChatMessage, ChatRequest, ChatResponse, WebSocketChatRequest
+from app.schemas.content.faq import FAQAnalysisRequest, FAQAnalysisResponse, FAQCluster, FAQQuestionInput
+from app.schemas.content.knowledge import KnowledgeDocumentInput
 
 __all__ = [
     "ChatMessage",

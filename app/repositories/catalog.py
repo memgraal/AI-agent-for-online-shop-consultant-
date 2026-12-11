@@ -1,128 +1,193 @@
 """Read-only retrieval from the nopCommerce PostgreSQL catalog."""
 
-from collections.abc import Mapping
+from dataclasses import dataclass
+from urllib.parse import quote
 
-from sqlalchemy import text
+from app.config import settings
+
+from sqlalchemy import (
+    Integer, Text, any_, bindparam, case, cast, column,
+    func, or_, select, table, true,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, REGCONFIG
+from sqlalchemy.sql.selectable import TableClause
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.repositories.base import RepositoryResult, not_configured
 
 
-_PRODUCT_DOCUMENTS_SQL = """
-WITH product_facts AS (
-    SELECT
-        p."Id" AS id,
-        CAST(p."Name" AS text) AS name,
-        CAST(p."Sku" AS text) AS sku,
-        CAST(p."ManufacturerPartNumber" AS text) AS manufacturer_part_number,
-        regexp_replace(
-            COALESCE(CAST(p."ShortDescription" AS text), ''), '<[^>]+>', ' ', 'g'
-        ) AS short_description,
-        p."Price" AS price,
-        p."OldPrice" AS old_price,
-        p."CallForPrice" AS call_for_price,
-        p."AvailableForPreOrder" AS available_for_preorder,
-        CASE
-            WHEN p."UseMultipleWarehouses" THEN COALESCE(inventory.stock_quantity, 0)
-            ELSE p."StockQuantity"
-        END AS stock_quantity,
-        COALESCE(manufacturers.names, '') AS manufacturers,
-        COALESCE(categories.names, '') AS categories,
-        COALESCE(specifications.facts, '') AS specifications,
-        CAST(url."Slug" AS text) AS slug,
-        CAST(p."FullDescription" AS text) AS full_description
-    FROM public."Product" AS p
-    LEFT JOIN LATERAL (
-        SELECT string_agg(DISTINCT CAST(m."Name" AS text), ', ') AS names
-        FROM public."Product_Manufacturer_Mapping" AS pm
-        JOIN public."Manufacturer" AS m ON m."Id" = pm."ManufacturerId"
-        WHERE pm."ProductId" = p."Id" AND m."Published" AND NOT m."Deleted"
-    ) AS manufacturers ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT string_agg(DISTINCT CAST(c."Name" AS text), ', ') AS names
-        FROM public."Product_Category_Mapping" AS pc
-        JOIN public."Category" AS c ON c."Id" = pc."CategoryId"
-        WHERE pc."ProductId" = p."Id" AND c."Published" AND NOT c."Deleted"
-    ) AS categories ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT string_agg(
-            DISTINCT CAST(sa."Name" AS text) || ': ' ||
-            COALESCE(NULLIF(CAST(ps."CustomValue" AS text), ''), CAST(sao."Name" AS text)),
-            '; '
-        ) AS facts
-        FROM public."Product_SpecificationAttribute_Mapping" AS ps
-        JOIN public."SpecificationAttributeOption" AS sao
-            ON sao."Id" = ps."SpecificationAttributeOptionId"
-        JOIN public."SpecificationAttribute" AS sa
-            ON sa."Id" = sao."SpecificationAttributeId"
-        WHERE ps."ProductId" = p."Id" AND ps."ShowOnProductPage"
-    ) AS specifications ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT SUM(pwi."StockQuantity" - pwi."ReservedQuantity")::integer AS stock_quantity
-        FROM public."ProductWarehouseInventory" AS pwi
-        WHERE pwi."ProductId" = p."Id"
-    ) AS inventory ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT ur."Slug"
-        FROM public."UrlRecord" AS ur
-        WHERE ur."EntityName" = 'Product'
-          AND ur."EntityId" = p."Id"
-          AND ur."IsActive"
-        ORDER BY (ur."LanguageId" = 0) DESC, ur."Id" DESC
-        LIMIT 1
-    ) AS url ON TRUE
-    WHERE p."Published" AND NOT p."Deleted" AND p."VisibleIndividually"
-), product_documents AS (
-    SELECT *, lower(concat_ws(
-        ' ', name, sku, manufacturer_part_number, manufacturers, categories,
-        regexp_replace(COALESCE(short_description, ''), '<[^>]+>', ' ', 'g'),
-        regexp_replace(COALESCE(full_description, ''), '<[^>]+>', ' ', 'g'),
-        specifications
-    )) AS search_document
-    FROM product_facts
-)
-"""
+_QUERY_TEXT_LIMIT = 1_000
+_QUERY_TERM_LIMIT = 12
+_NAME_MATCH_CANDIDATES = 3
 
-_SEARCH_SQL = text(
-    _PRODUCT_DOCUMENTS_SQL
-    + """
-SELECT
-    pd.id, pd.name, pd.sku, pd.manufacturer_part_number,
-    pd.short_description, pd.price, pd.old_price, pd.call_for_price,
-    pd.available_for_preorder, pd.stock_quantity, pd.manufacturers,
-    pd.categories, pd.specifications, pd.slug, score.relevance
-FROM product_documents AS pd
-CROSS JOIN LATERAL (
-    SELECT COUNT(*)::integer AS relevance
-    FROM (
-        SELECT DISTINCT term
-        FROM regexp_split_to_table(lower(CAST(:query AS text)), '[^[:alnum:]_-]+') AS term
-        WHERE length(term) >= 2
-        LIMIT 12
-    ) AS terms
-    WHERE pd.search_document ILIKE '%' || terms.term || '%'
-) AS score
-WHERE score.relevance > 0
-ORDER BY score.relevance DESC, pd.name, pd.id
-LIMIT :limit
-"""
+
+def _table(name: str, *names: str) -> TableClause:
+    return table(name, *(column(name) for name in names), schema="public")
+
+
+_product = _table(
+    "Product", "Id", "Name", "Sku", "ManufacturerPartNumber", "ShortDescription",
+    "FullDescription", "Price", "OldPrice", "CallForPrice", "AvailableForPreOrder",
+    "UseMultipleWarehouses", "StockQuantity", "Published", "Deleted", "VisibleIndividually",
+)
+_manufacturer = _table("Manufacturer", "Id", "Name", "Published", "Deleted")
+_manufacturer_link = _table("Product_Manufacturer_Mapping", "ProductId", "ManufacturerId")
+_category = _table("Category", "Id", "Name", "Published", "Deleted")
+_category_link = _table("Product_Category_Mapping", "ProductId", "CategoryId")
+_spec_link = _table(
+    "Product_SpecificationAttribute_Mapping", "ProductId", "SpecificationAttributeOptionId",
+    "CustomValue", "ShowOnProductPage",
+)
+_spec_option = _table("SpecificationAttributeOption", "Id", "Name", "SpecificationAttributeId")
+_spec = _table("SpecificationAttribute", "Id", "Name")
+_inventory = _table("ProductWarehouseInventory", "ProductId", "StockQuantity", "ReservedQuantity")
+_slug = _table("UrlRecord", "Id", "EntityId", "EntityName", "LanguageId", "IsActive", "Slug")
+
+_VISIBLE = (_product.c.Published.is_(True), _product.c.Deleted.is_(False), _product.c.VisibleIndividually.is_(True))
+_BRANDS = (
+    select(func.string_agg(cast(_manufacturer.c.Name, Text).distinct(), ", "))
+    .select_from(_manufacturer_link.join(_manufacturer, _manufacturer.c.Id == _manufacturer_link.c.ManufacturerId))
+    .where(
+        _manufacturer_link.c.ProductId == _product.c.Id,
+        _manufacturer.c.Published.is_(True), _manufacturer.c.Deleted.is_(False),
+    )
+    .correlate(_product)
+    .scalar_subquery()
+)
+_CATEGORIES = (
+    select(func.string_agg(cast(_category.c.Name, Text).distinct(), ", "))
+    .select_from(_category_link.join(_category, _category.c.Id == _category_link.c.CategoryId))
+    .where(
+        _category_link.c.ProductId == _product.c.Id,
+        _category.c.Published.is_(True), _category.c.Deleted.is_(False),
+    )
+    .correlate(_product)
+    .scalar_subquery()
+)
+_SPECIFICATIONS = (
+    select(func.string_agg((
+        cast(_spec.c.Name, Text) + ": " + func.coalesce(
+            func.nullif(cast(_spec_link.c.CustomValue, Text), ""), cast(_spec_option.c.Name, Text),
+        )
+    ).distinct(), "; "))
+    .select_from(
+        _spec_link.join(_spec_option, _spec_option.c.Id == _spec_link.c.SpecificationAttributeOptionId)
+        .join(_spec, _spec.c.Id == _spec_option.c.SpecificationAttributeId)
+    )
+    .where(_spec_link.c.ProductId == _product.c.Id, _spec_link.c.ShowOnProductPage)
+    .correlate(_product)
+    .scalar_subquery()
+)
+_STOCK = (
+    select(cast(func.sum(_inventory.c.StockQuantity - _inventory.c.ReservedQuantity), Integer))
+    .where(_inventory.c.ProductId == _product.c.Id)
+    .correlate(_product)
+    .scalar_subquery()
+)
+_ACTIVE_SLUG = (
+    select(cast(_slug.c.Slug, Text))
+    .where(_slug.c.EntityName == "Product", _slug.c.EntityId == _product.c.Id, _slug.c.IsActive)
+    .order_by((_slug.c.LanguageId == 0).desc(), _slug.c.Id.desc())
+    .limit(1)
+    .correlate(_product)
+    .scalar_subquery()
+)
+_PRODUCT_FACTS = (
+    select(
+        _product.c.Id.label("id"), cast(_product.c.Name, Text).label("name"),
+        cast(_product.c.Sku, Text).label("sku"),
+        cast(_product.c.ManufacturerPartNumber, Text).label("manufacturer_part_number"),
+        func.regexp_replace(func.coalesce(cast(_product.c.ShortDescription, Text), ""), "<[^>]+>", " ", "g")
+        .label("short_description"),
+        _product.c.FullDescription.label("full_description"),
+        _product.c.Price.label("price"), _product.c.OldPrice.label("old_price"),
+        _product.c.CallForPrice.label("call_for_price"),
+        _product.c.AvailableForPreOrder.label("available_for_preorder"),
+        case((_product.c.UseMultipleWarehouses, func.coalesce(_STOCK, 0)), else_=_product.c.StockQuantity)
+        .label("stock_quantity"),
+        func.coalesce(_BRANDS, "").label("manufacturers"),
+        func.coalesce(_CATEGORIES, "").label("categories"),
+        func.coalesce(_SPECIFICATIONS, "").label("specifications"),
+        _ACTIVE_SLUG.label("slug"),
+    )
+    .where(*_VISIBLE)
+    .cte("product_facts")
+)
+_facts = _PRODUCT_FACTS.c
+_RESULT_FIELDS = tuple(field for field in _facts if field.key != "full_description")
+
+_words = func.regexp_split_to_table(
+    func.lower(bindparam("query", type_=Text)), "[^[:alnum:]_-]+",
+).table_valued(column("term", Text)).render_derived()
+_russian = cast("russian", REGCONFIG)
+_terms = (
+    select(_words.c.term, func.plainto_tsquery(_russian, _words.c.term).label("tsquery"))
+    .where(func.length(_words.c.term) >= 2)
+    .distinct()
+    .limit(_QUERY_TERM_LIMIT)
+    .cte("terms")
+    .prefix_with("MATERIALIZED")
+)
+_search_document = (
+    select(func.lower(func.concat_ws(
+        " ", _facts.name, _facts.sku, _facts.manufacturer_part_number, _facts.manufacturers,
+        _facts.categories, _facts.short_description,
+        func.regexp_replace(func.coalesce(cast(_facts.full_description, Text), ""), "<[^>]+>", " ", "g"),
+        _facts.specifications,
+    )).label("value"))
+    .correlate(_PRODUCT_FACTS)
+    .offset(0)
+    .lateral()
+)
+_score = (
+    select(cast(func.count(), Integer).label("relevance"))
+    .select_from(_terms)
+    .where(or_(
+        _search_document.c.value.ilike("%" + _terms.c.term + "%"),
+        func.to_tsvector(_russian, _search_document.c.value).bool_op("@@")(_terms.c.tsquery),
+    ))
+    .correlate(_search_document)
+    .lateral()
+)
+_SEARCH = (
+    select(*_RESULT_FIELDS, _score.c.relevance)
+    .select_from(_PRODUCT_FACTS.join(_search_document, true()).join(_score, true()))
+    .where(_score.c.relevance > 0)
+    .order_by(_score.c.relevance.desc(), _facts.name, _facts.id)
+    .limit(bindparam("limit", type_=Integer))
+)
+_identifiers = bindparam("identifiers", type_=ARRAY(Text))
+_COMPARE = (
+    select(*_RESULT_FIELDS)
+    .where(or_(cast(_facts.id, Text) == any_(_identifiers), func.lower(func.coalesce(_facts.sku, "")) == any_(_identifiers)))
+    .order_by(_facts.name, _facts.id)
+    .limit(bindparam("limit", type_=Integer))
+)
+_CARDS_BY_SKU = (
+    select(cast(_product.c.Name, Text).label("name"), cast(_product.c.Sku, Text).label("sku"),
+           _ACTIVE_SLUG.label("slug"))
+    .where(*_VISIBLE, func.lower(_product.c.Sku) == func.lower(bindparam("sku", type_=Text)))
+    .limit(2)
+)
+_OVERVIEW = (
+    select(_category.c.Name)
+    .select_from(
+        _category.join(_category_link, _category_link.c.CategoryId == _category.c.Id)
+        .join(_product, _product.c.Id == _category_link.c.ProductId)
+    )
+    .where(_category.c.Published.is_(True), _category.c.Deleted.is_(False), *_VISIBLE)
+    .group_by(_category.c.Id, _category.c.Name)
+    .order_by(func.count(_product.c.Id.distinct()).desc(), _category.c.Name, _category.c.Id)
+    .limit(bindparam("limit", type_=Integer))
 )
 
-_COMPARE_SQL = text(
-    _PRODUCT_DOCUMENTS_SQL
-    + """
-SELECT
-    pd.id, pd.name, pd.sku, pd.manufacturer_part_number,
-    pd.short_description, pd.price, pd.old_price, pd.call_for_price,
-    pd.available_for_preorder, pd.stock_quantity, pd.manufacturers,
-    pd.categories, pd.specifications, pd.slug
-FROM product_documents AS pd
-WHERE CAST(pd.id AS text) = ANY(CAST(:identifiers AS text[]))
-   OR lower(COALESCE(pd.sku, '')) = ANY(CAST(:identifiers AS text[]))
-ORDER BY pd.name, pd.id
-LIMIT 20
-"""
-)
+
+@dataclass(frozen=True)
+class CatalogCard:
+    name: str
+    sku: str
+    url: str | None
 
 
 class CatalogRepository:
@@ -131,14 +196,35 @@ class CatalogRepository:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        *,
+        public_url: str | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._public_url = public_url
 
     def configure(
         self,
         session_factory: async_sessionmaker[AsyncSession] | None,
     ) -> None:
         self._session_factory = session_factory
+
+    async def overview(self) -> list[str] | None:
+        """Return the most populated visible categories."""
+        if self._session_factory is None:
+            return None
+        async with self._session_factory() as session:
+            names = await session.scalars(_OVERVIEW, {"limit": settings.catalog_overview_limit})
+            return list(names)
+
+    async def cards_by_sku(self, sku: str) -> list[CatalogCard] | None:
+        if self._session_factory is None:
+            return None
+        async with self._session_factory() as session:
+            result = await session.execute(_CARDS_BY_SKU, {"sku": sku})
+            return [
+                CatalogCard(name=row.name, sku=row.sku, url=self._product_url(row.slug))
+                for row in result
+            ]
 
     async def search(self, query: str, filters: dict[str, object]) -> RepositoryResult:
         if self._session_factory is None:
@@ -158,8 +244,8 @@ class CatalogRepository:
 
         async with self._session_factory() as session:
             result = await session.execute(
-                _SEARCH_SQL,
-                {"query": retrieval_query[:1_000], "limit": 8},
+                _SEARCH,
+                {"query": retrieval_query[:_QUERY_TEXT_LIMIT], "limit": settings.catalog_search_limit},
             )
         products = [self._product(row) for row in result.mappings().all()]
         return RepositoryResult(
@@ -167,6 +253,7 @@ class CatalogRepository:
             data={
                 "query": query,
                 "results": products,
+                "status": "found" if products else "no_matches",
                 "source": "postgresql_store_catalog",
             },
         )
@@ -179,15 +266,34 @@ class CatalogRepository:
         if self._session_factory is None:
             return not_configured("catalog", "compare")
 
+        limit = settings.catalog_compare_limit
         identifiers = list(
             dict.fromkeys(value.casefold().strip() for value in product_ids if value.strip())
-        )[:20]
+        )[:limit]
         if not identifiers:
             return RepositoryResult(configured=True, data={"products": []})
 
         async with self._session_factory() as session:
-            result = await session.execute(_COMPARE_SQL, {"identifiers": identifiers})
+            result = await session.execute(_COMPARE, {"identifiers": identifiers, "limit": limit})
         products = [self._product(row) for row in result.mappings().all()]
+        if len(products) < len(identifiers):
+            matched: set[str] = {
+                str(product[field]).casefold()
+                for product in products for field in ("id", "sku")
+            }
+            async with self._session_factory() as session:
+                for identifier in identifiers:
+                    if identifier in matched or len(products) >= limit:
+                        continue
+                    candidates = await session.execute(
+                        _SEARCH, {"query": identifier, "limit": _NAME_MATCH_CANDIDATES},
+                    )
+                    for row in candidates.mappings():
+                        if identifier in str(row["name"]).casefold() and all(
+                            product["id"] != row["id"] for product in products
+                        ):
+                            products.append(self._product(row))
+                            break
         if attributes:
             requested = tuple(value.casefold().strip() for value in attributes if value.strip())
             for product in products:
@@ -202,9 +308,13 @@ class CatalogRepository:
             data={"products": products, "source": "postgresql_store_catalog"},
         )
 
-    @staticmethod
-    def _product(row: Mapping[str, object]) -> dict[str, object]:
+    def _product_url(self, slug: object) -> str | None:
+        root = (settings.catalog_public_url if self._public_url is None else self._public_url).rstrip("/")
+        return f"{root}/{quote(slug, safe='')}" if root and isinstance(slug, str) and slug else None
+
+    def _product(self, row: RowMapping) -> dict[str, object]:
         stock_quantity = row.get("stock_quantity")
+        slug: object = row.get("slug")
         return {
             "id": row.get("id"),
             "name": row.get("name"),
@@ -220,7 +330,8 @@ class CatalogRepository:
             "in_stock": isinstance(stock_quantity, int) and stock_quantity > 0,
             "available_for_preorder": row.get("available_for_preorder"),
             "specifications": row.get("specifications"),
-            "slug": row.get("slug"),
+            "slug": slug,
+            "url": self._product_url(slug),
             "relevance": row.get("relevance"),
         }
 

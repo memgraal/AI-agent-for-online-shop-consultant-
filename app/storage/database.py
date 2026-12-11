@@ -1,97 +1,94 @@
-"""Small async SQLAlchemy storage layer for assistant runtime state."""
+"""Async database lifecycle and settings bootstrap for assistant runtime state."""
 
-from datetime import datetime
+import asyncio
 
-from sqlalchemy import DateTime, Float, Integer, Text, func, select, text
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
+from app import config
 from app.constants import AI_AGENT_SETTINGS_ID
+from app.storage.models import (
+    AssistantContentHistory,
+    AssistantContentState,
+    AssistantSettings,
+    Base,
+    ChatEventRecord,
+    ConversationMessageRecord,
+    ConversationRecord,
+    KnowledgeChunkRecord,
+    KnowledgeDocumentRecord,
+    KnowledgeDocumentVersionRecord,
+    OperatorTicketRecord,
+)
+
+__all__ = [
+    "AssistantContentHistory",
+    "AssistantContentState",
+    "AssistantSettings",
+    "Base",
+    "ChatEventRecord",
+    "ConversationMessageRecord",
+    "ConversationRecord",
+    "KnowledgeChunkRecord",
+    "KnowledgeDocumentRecord",
+    "KnowledgeDocumentVersionRecord",
+    "OperatorTicketRecord",
+    "close_database",
+    "create_database",
+    "initialize_database",
+]
 
 
-class Base(DeclarativeBase):
-    pass
-
-
-class AssistantContentState(Base):
-    __tablename__ = "ai_assistant_content_state"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    controls: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-
-class AssistantContentHistory(Base):
-    __tablename__ = "ai_assistant_content_history"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    controls: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-
-class AssistantSettings(Base):
-    """Singleton configuration record for mutable AI-agent settings.
-
-    Provider secrets intentionally stay in environment variables or a secret
-    manager. This table stores non-secret runtime settings and editable prompts
-    so the future admin API can update them without changing the deployment.
-    """
-
-    __tablename__ = "ai_agent_settings"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=AI_AGENT_SETTINGS_ID)
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    llm_provider: Mapped[str] = mapped_column(Text, nullable=False)
-    llm_model: Mapped[str] = mapped_column(Text, nullable=False)
-    llm_base_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    llm_timeout_seconds: Mapped[float] = mapped_column(Float, nullable=False)
-    llm_temperature: Mapped[float] = mapped_column(Float, nullable=False)
-    llm_max_retries: Mapped[int] = mapped_column(Integer, nullable=False)
-    llm_quick_max_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
-    llm_max_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
-    chat_context_max_messages: Mapped[int] = mapped_column(Integer, nullable=False)
-    chat_max_context_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
-    agent_recursion_limit: Mapped[int] = mapped_column(Integer, nullable=False)
-    agent_max_llm_calls: Mapped[int] = mapped_column(Integer, nullable=False)
-    system_prompts: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False, default=dict)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
+def create_database(
+    url: str, *, read_only: bool = False,
+) -> tuple[async_sessionmaker[AsyncSession], AsyncEngine]:
+    connect_args = {"server_settings": {"default_transaction_read_only": "on"}} if read_only else {}
+    engine = create_async_engine(
+        url, pool_pre_ping=True, pool_size=config.settings.database_pool_size,
+        max_overflow=config.settings.database_max_overflow, connect_args=connect_args,
     )
-
-
-def create_database(url: str) -> tuple[async_sessionmaker[AsyncSession], AsyncEngine]:
-    engine = create_async_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=10)
     return async_sessionmaker(engine, expire_on_commit=False), engine
 
 
-async def initialize_database(engine: AsyncEngine) -> None:
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-        # ``create_all`` does not alter an existing table. This keeps databases
-        # created by the first settings-table version compatible after adding
-        # the context-message limit.
-        await connection.execute(
-            text(
-                "ALTER TABLE ai_agent_settings "
-                "ADD COLUMN IF NOT EXISTS chat_context_max_messages "
-                "INTEGER NOT NULL DEFAULT 20"
+def create_database_probe(url: str) -> AsyncEngine:
+    return create_async_engine(url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+
+
+async def initialize_database(engine: AsyncEngine, database_url: str) -> None:
+    from app.storage.migrations import upgrade_database
+
+    async with engine.connect() as connection:
+        await connection.execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            # A waiting transaction can block CREATE INDEX CONCURRENTLY on PostgreSQL 16.
+            while not await connection.scalar(text("SELECT pg_try_advisory_lock(731942, 0)")):
+                await asyncio.sleep(0.2)
+            await upgrade_database(database_url)
+            await connection.rollback()
+            await connection.execution_options(
+                isolation_level=connection.default_isolation_level
             )
-        )
-    await _seed_agent_settings(engine)
+            await _seed_agent_settings(connection)
+        finally:
+            # Closing the physical session releases its lock before returning the pool slot.
+            await connection.invalidate()
 
 
-async def _seed_agent_settings(engine: AsyncEngine) -> None:
+async def _seed_agent_settings(connection: AsyncConnection) -> None:
     """Create the initial agent settings row without persisting any secret."""
-    from app.config import settings
     from app.prompts.admin import ADMIN_SYSTEM_PROMPT
     from app.prompts.admin_catalog import ATTRIBUTE_NORMALIZATION_SYSTEM_PROMPT
     from app.prompts.admin_product import PRODUCT_SEO_SYSTEM_PROMPT
     from app.prompts.customer import CUSTOMER_SYSTEM_PROMPT
     from app.prompts.faq_analysis import FAQ_ANALYSIS_SYSTEM_PROMPT
 
+    settings = config.settings
     default_prompts = _default_system_prompts(
         customer=CUSTOMER_SYSTEM_PROMPT,
         admin=ADMIN_SYSTEM_PROMPT,
@@ -99,17 +96,15 @@ async def _seed_agent_settings(engine: AsyncEngine) -> None:
         product_seo=PRODUCT_SEO_SYSTEM_PROMPT,
         attribute_normalization=ATTRIBUTE_NORMALIZATION_SYSTEM_PROMPT,
     )
-    async with AsyncSession(engine, expire_on_commit=False) as session:
+    async with AsyncSession(connection, expire_on_commit=False) as session:
         existing = (
             await session.execute(
-                select(AssistantSettings).where(
-                    AssistantSettings.id == AI_AGENT_SETTINGS_ID
-                )
+                select(AssistantSettings)
+                .where(AssistantSettings.id == AI_AGENT_SETTINGS_ID)
+                .with_for_update()
             )
         ).scalar_one_or_none()
         if existing is not None:
-            # Preserve edited prompts, but backfill roles added in a later
-            # application version so old rows remain fully usable.
             existing_prompts = existing.system_prompts or {}
             missing_prompts = {
                 key: value
@@ -117,10 +112,7 @@ async def _seed_agent_settings(engine: AsyncEngine) -> None:
                 if key not in existing_prompts
             }
             if missing_prompts:
-                existing.system_prompts = {
-                    **existing_prompts,
-                    **missing_prompts,
-                }
+                existing.system_prompts = {**existing_prompts, **missing_prompts}
                 await session.commit()
             return
 

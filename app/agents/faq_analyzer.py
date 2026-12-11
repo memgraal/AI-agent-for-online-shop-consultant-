@@ -1,5 +1,6 @@
 """LangGraph workflow for turning customer questions into FAQ candidates."""
 
+import asyncio
 import json
 import logging
 from time import perf_counter
@@ -19,11 +20,12 @@ from app.agents.faq_schemas import (
 )
 from app.config import settings
 from app.providers.chat_model import create_chat_model
-from app.schemas.faq import FAQCategory
-from app.services.agent_settings import agent_settings
+from app.schemas.content.faq import FAQCategory
+from app.services.runtime.configuration.agent_settings import active_agent_settings
+from app.services.runtime.configuration.prompts import resolve_prompt
 from app.services.logging import log_event
-from app.services.jev_classification import classify_faq_questions
-from app.services.model_capacity import ModelOverloadedError, model_capacity
+from app.services.knowledge.jev_classification import classify_faq_questions
+from app.services.runtime.capacity.model_capacity import ModelOverloadedError, model_capacity
 
 logger = logging.getLogger("app.agents.faq_analyzer")
 
@@ -63,7 +65,7 @@ def _fallback_text_analysis(rows: list[dict[str, object]]) -> FAQTextDraft:
     clusters = [
         FAQTextClusterDraft(
             source_indexes=[_row_index(row)],
-            normalized_question=_row_question(row),
+            normalized_question=_row_question(row)[:500],
             faq_score=0,
             rationale="Основная модель не сформировала ответ; требуется ручная проверка.",
             answer=next(
@@ -90,7 +92,7 @@ def build_faq_analyzer():
         method="function_calling",
     )
 
-    async def classify(state: FAQAnalysisState) -> dict[str, JEvClassificationDraft]:
+    async def classify(state: FAQAnalysisState) -> dict[str, JEvClassificationDraft | bool]:
         started = perf_counter()
         log_event(
             logger,
@@ -101,9 +103,10 @@ def build_faq_analyzer():
         )
         try:
             rows = _decode_rows(state["input_text"])
-            classification = await classify_faq_questions(
-                [_row_question(row) for row in rows]
-            )
+            async with asyncio.timeout(settings.faq_classification_timeout_seconds):
+                classification = await classify_faq_questions(
+                    [_row_question(row) for row in rows]
+                )
             log_event(
                 logger,
                 logging.INFO,
@@ -112,7 +115,7 @@ def build_faq_analyzer():
                 llm_model=settings.jev_llm_model,
                 duration_ms=round((perf_counter() - started) * 1000, 2),
             )
-            return {"classification": classification}
+            return {"classification": classification, "classification_degraded": False}
         except ModelOverloadedError:
             raise
         except Exception as exc:
@@ -130,11 +133,12 @@ def build_faq_analyzer():
                 "classification": JEvClassificationDraft(
                     assignments=[
                         FAQCategoryAssignment(
-                            source_index=_row_index(row), category="прочее"
+                            source_index=_row_index(row), category=FAQCategory.OTHER
                         )
                         for row in rows
                     ]
-                )
+                ),
+                "classification_degraded": True,
             }
 
     async def write_text(state: FAQAnalysisState) -> dict[str, FAQTextDraft]:
@@ -151,7 +155,7 @@ def build_faq_analyzer():
         for row in rows:
             row["category"] = categories.get(_row_index(row), "прочее")
 
-        runtime = agent_settings.get().settings
+        runtime = active_agent_settings().get().settings
         log_event(
             logger,
             logging.INFO,
@@ -160,10 +164,13 @@ def build_faq_analyzer():
             llm_model=runtime.llm_model,
         )
         try:
-            async with model_capacity.slot():
+            async with (
+                asyncio.timeout(settings.faq_generation_timeout_seconds),
+                model_capacity.slot(),
+            ):
                 text_analysis = await text_model.ainvoke(
                     [
-                        SystemMessage(content=agent_settings.prompt("faq_analysis")),
+                        SystemMessage(content=await resolve_prompt("faq_analysis")),
                         HumanMessage(content=json.dumps(rows, ensure_ascii=False)),
                     ],
                     max_tokens=runtime.llm_max_output_tokens,
@@ -210,6 +217,7 @@ def build_faq_analyzer():
 
         clusters: list[FAQClusterDraft] = []
         assigned_indexes: set[int] = set()
+        classification_degraded = state.get("classification_degraded", False)
         for draft in text_analysis.clusters:
             indexes = [
                 index
@@ -221,7 +229,7 @@ def build_faq_analyzer():
             # cluster instead of letting its output overwrite the classification.
             indexes_by_category: dict[FAQCategory, list[int]] = {}
             for index in indexes:
-                category = category_by_index.get(index, "прочее")
+                category = category_by_index.get(index, FAQCategory.OTHER)
                 indexes_by_category.setdefault(category, []).append(index)
             for category, category_indexes in indexes_by_category.items():
                 clusters.append(
@@ -229,15 +237,21 @@ def build_faq_analyzer():
                         source_indexes=category_indexes,
                         normalized_question=draft.normalized_question,
                         category=category,
-                        faq_score=draft.faq_score,
-                        rationale=draft.rationale,
+                        faq_score=0 if classification_degraded else draft.faq_score,
+                        rationale=(
+                            "Категория не подтверждена. " + draft.rationale[:970]
+                            if classification_degraded else draft.rationale
+                        ),
                         answer=draft.answer,
                     )
                 )
 
+        summary = text_analysis.summary
+        if classification_degraded:
+            summary = "Классификатор недоступен. Требуется ручная проверка категорий. " + summary[:1400]
         return {
             "analysis": FAQAnalysisDraft(
-                summary=text_analysis.summary, clusters=clusters
+                summary=summary, clusters=clusters
             )
         }
 

@@ -2,16 +2,15 @@ import json
 
 from langchain_core.tools import tool
 
-from app.repositories.analytics import AnalyticsRepository
-from app.schemas.admin_catalog import (
+from app.repositories.analytics import analytics_repository
+from app.schemas.admin.admin_catalog import (
     AttributeNormalizationRequest,
     DuplicateScanRequest,
 )
-from app.services.admin_catalog import find_duplicate_candidates, normalize_product_attributes
-from app.services.admin_product import generate_product_content
+from app.services.catalog.admin_catalog import find_duplicate_candidates, normalize_product_attributes
+from app.services.catalog.admin_product import generate_product_content
 from app.tools.observability import run_tool
-
-analytics = AnalyticsRepository()
+from app.shop_context import for_shop
 
 
 @tool
@@ -39,6 +38,7 @@ async def find_product_duplicates(products: str) -> str:
 @tool
 async def summarize_customer_questions(period: str = "") -> str:
     """Подготовить сводку частых вопросов по обезличенным обращениям за период."""
+    analytics = for_shop(analytics_repository, lambda shop: shop.analytics)
     return await run_tool("summarize_customer_questions", lambda: analytics.summarize_questions(period))
 
 

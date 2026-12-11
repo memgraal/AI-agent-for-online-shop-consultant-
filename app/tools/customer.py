@@ -1,55 +1,61 @@
+from typing import Annotated, Literal
+
+from langgraph.prebuilt import InjectedState
 from langchain_core.tools import tool
 
+from app.shop_context import for_shop
 from app.repositories.catalog import CatalogRepository
 from app.repositories.knowledge import knowledge_repository
-from app.repositories.orders import OrderRepository
-from app.schemas.operator import OperatorRequest
-from app.services.operator_handoff import operator_handoff_queue
+from app.schemas.conversation.operator import OperatorRequest
+from app.services.conversation.operator_handoff import operator_handoff_queue
 from app.tools.observability import run_tool
 from app.services.logging import log_event
 import logging
 
 catalog = CatalogRepository()
-orders = OrderRepository()
 
 
-@tool
+@tool(response_format="content_and_artifact")
 async def search_catalog(query: str, object_type: str = "", area_m2: float | None = None,
-                         requirements: str = "") -> str:
+                         requirements: str = "",
+                         output: Annotated[
+                             Literal["analysis", "cards"],
+                             "Выбери cards, если покупателю нужны только карточки с названиями, артикулами и ссылками.",
+                         ] = "analysis") -> tuple[str, str]:
     """Подобрать товары каталога под задачу и параметры объекта."""
-    return await run_tool("search_catalog", lambda: catalog.search(query, {
+    result = await run_tool("search_catalog", lambda: for_shop(catalog, lambda shop: shop.catalog).search(query, {
         "object_type": object_type, "area_m2": area_m2, "requirements": requirements,
-    }))
+    }), cache_args=(query, object_type, str(area_m2), requirements))
+    return result, output
 
 
 @tool
 async def compare_products(product_ids_or_skus: list[str], attributes: list[str]) -> str:
     """Сравнить указанные товары по характеристикам их карточек."""
-    return await run_tool("compare_products", lambda: catalog.compare(product_ids_or_skus, attributes))
+    return await run_tool("compare_products", lambda: for_shop(catalog, lambda shop: shop.catalog).compare(product_ids_or_skus, attributes))
 
 
 @tool
 async def search_knowledge_base(query: str, product_or_sku: str = "") -> str:
     """Найти информацию в документах и базе знаний магазина."""
-    return await run_tool("search_knowledge_base", lambda: knowledge_repository.search(query, product_or_sku))
+    expanded_query = f"{query} {product_or_sku}".strip() if product_or_sku else query
+    return await run_tool("search_knowledge_base", lambda: for_shop(knowledge_repository, lambda shop: shop.knowledge).search(expanded_query, product_or_sku),
+                          cache_args=(query, product_or_sku))
 
 
 @tool
-async def validate_company_details(details: str) -> str:
-    """Проверить формат реквизитов юрлица; не включайте лишние персональные данные."""
-    return await run_tool("validate_company_details", lambda: orders.validate_company_details(details))
-
-
-@tool
-async def calculate_order_total(items: str, customer_type: str = "", purchase_total: float | None = None) -> str:
-    """Рассчитать итоговую сумму корзины и применимые правила скидок."""
-    return await run_tool("calculate_order_total", lambda: orders.calculate_total(items, customer_type, purchase_total))
-
-
-@tool
-async def call_operator(reason: str) -> str:
+async def call_operator(
+    reason: str,
+    conversation_id: Annotated[str | None, InjectedState("conversation_id")],
+    conversation_scope: Annotated[str, InjectedState("conversation_scope")] = "customer",
+) -> str:
     """Создать локальную заявку оператору; внешний сервис пока не подключён."""
-    ticket = await operator_handoff_queue.create(OperatorRequest(reason=reason))
+    if not conversation_id:
+        raise ValueError("Для заявки требуется ID текущего диалога.")
+    ticket = await for_shop(operator_handoff_queue, lambda shop: shop.operator_queue).create(
+        OperatorRequest(reason=reason, conversation_id=conversation_id),
+        guest=not conversation_scope.startswith("customer:"),
+    )
     log_event(logging.getLogger("app.tools"), logging.INFO,
               "tool.completed", tool="call_operator", status=ticket.status)
     return ticket.model_dump_json()
@@ -66,7 +72,7 @@ async def create_installation_brief(
     constraints: str = "",
 ) -> str:
     """Собрать вводные в краткое ТЗ для консультации или передачи монтажнику."""
-    from app.services.project_brief import render_installation_brief
+    from app.services.conversation.project_brief import render_installation_brief
 
     log_event(logging.getLogger("app.tools"), logging.INFO,
               "tool.started", tool="create_installation_brief")
@@ -86,5 +92,4 @@ async def create_installation_brief(
 
 
 CUSTOMER_TOOLS = [search_catalog, compare_products, search_knowledge_base,
-                  validate_company_details, calculate_order_total, call_operator,
-                  create_installation_brief]
+                  call_operator, create_installation_brief]

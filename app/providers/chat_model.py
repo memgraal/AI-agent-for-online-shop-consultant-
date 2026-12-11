@@ -8,7 +8,7 @@ from pydantic import SecretStr
 
 from app.config import Settings, settings
 from app.constants import ROUTERAI_BASE_URL, YANDEX_AI_STUDIO_BASE_URL
-from app.services.agent_settings import agent_settings
+from app.services.runtime.configuration.agent_settings import active_agent_settings
 from app.services.logging import log_event
 
 logger = logging.getLogger("app.providers.chat_model")
@@ -17,9 +17,9 @@ logger = logging.getLogger("app.providers.chat_model")
 def create_chat_model(config: Settings | None = None) -> ChatOpenAI:
     """Build a ChatOpenAI transport for OpenAI, Yandex AI Studio, or compatible APIs."""
     config = config or settings
-    runtime = agent_settings.get().settings if config is settings else None
+    runtime = active_agent_settings().get().settings if config is settings else None
     started = perf_counter()
-    provider = runtime.llm_provider if runtime is not None else config.llm_provider
+    provider = config.llm_provider
     model = (runtime.llm_model if runtime is not None else config.llm_model).strip()
     api_key = config.llm_api_key.strip()
 
@@ -33,7 +33,7 @@ def create_chat_model(config: Settings | None = None) -> ChatOpenAI:
         if not model:
             raise RuntimeError("LLM_MODEL не должен быть пустым.")
 
-        base_url = runtime.llm_base_url if runtime is not None else config.llm_base_url
+        base_url = config.llm_base_url
         default_headers = None
 
         if provider == "openai":
